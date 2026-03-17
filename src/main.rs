@@ -23,6 +23,11 @@ const EXCLUDED_DIRS: &[&str] = &[
     ".dart_tool",
     ".pub-cache",
     "_build",
+    ".cargo",
+    ".rustup",
+    ".antigravity",
+    ".cache",
+    ".local",
 ];
 
 /// Project type definition with its marker file
@@ -129,6 +134,10 @@ struct Args {
     /// Defaults to current directory
     #[arg(short, long, default_value = ".")]
     path: String,
+
+    /// Search without excluding common directories (node_modules, target, .git, etc.)
+    #[arg(long)]
+    no_excluded: bool,
 }
 
 fn should_skip_dir(dir_name: &str) -> bool {
@@ -164,11 +173,18 @@ fn detect_project(path: &Path, filename: &str) -> Option<Project> {
     None
 }
 
-fn find_projects(search_path: &str, language_filter: Option<&str>) -> Vec<Project> {
+fn find_projects(
+    search_path: &str,
+    language_filter: Option<&str>,
+    no_excluded_filter: bool,
+) -> Vec<Project> {
     let mut projects: Vec<Project> = Vec::new();
     let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let walker = WalkDir::new(search_path).into_iter().filter_entry(|e| {
+        if no_excluded_filter {
+            return true;
+        }
         // Skip excluded directories
         if e.file_type().is_dir() {
             if let Some(name) = e.file_name().to_str() {
@@ -218,7 +234,7 @@ fn main() {
     }
     println!();
 
-    let projects = find_projects(&args.path, language_filter);
+    let projects = find_projects(&args.path, language_filter, args.no_excluded);
 
     if projects.is_empty() {
         println!("No projects found.");
