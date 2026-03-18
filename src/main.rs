@@ -1,4 +1,5 @@
 use clap::Parser;
+use comfy_table::Table;
 use inquire::Select;
 use std::{path::Path, process::Command};
 use walkdir::WalkDir;
@@ -111,13 +112,30 @@ struct Project {
     language: String,
 }
 
+impl Project {
+    fn language_icon(&self) -> &str {
+        match self.language.as_str() {
+            "rust" => "🦀",
+            "go" => "🐹",
+            "python" => "🐍",
+            "node" => "⬢",
+            "java" => "☕",
+            "dotnet" => "🟦",
+            "php" => "🐘",
+            "ruby" => "💎",
+            "flutter" => "🐦",
+            "cpp" => "⚙️",
+            "csharp" => "🔷",
+            "elixir" => "💧",
+            "zig" => "⚡",
+            _ => "📦",
+        }
+    }
+}
+
 impl std::fmt::Display for Project {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{:<20} [{:<8}] → {}",
-            self.name, self.language, self.path
-        )
+        write!(f, "{}  {}", self.language_icon(), self.name)
     }
 }
 
@@ -138,6 +156,10 @@ struct Args {
     /// Search without excluding common directories (node_modules, target, .git, etc.)
     #[arg(long)]
     no_excluded: bool,
+
+    /// Show language icons mapping and exit
+    #[arg(long)]
+    show_icons: bool,
 }
 
 fn should_skip_dir(dir_name: &str) -> bool {
@@ -226,6 +248,32 @@ fn find_projects(
 
 fn main() {
     let args = Args::parse();
+
+    if args.show_icons {
+        println!("📋 Language Icon Mapping:\n");
+        let icons = vec![
+            ("🦀", "Rust"),
+            ("🐹", "Go"),
+            ("🐍", "Python"),
+            ("⬢", "Node.js"),
+            ("☕", "Java"),
+            ("🟦", ".NET"),
+            ("🐘", "PHP"),
+            ("💎", "Ruby"),
+            ("🐦", "Flutter"),
+            ("⚙️", "C++"),
+            ("🔷", "C#"),
+            ("💧", "Elixir"),
+            ("⚡", "Zig"),
+            ("📦", "Other"),
+        ];
+        for (icon, lang) in icons {
+            println!("  {} → {}", icon, lang);
+        }
+        println!();
+        return;
+    }
+
     let language_filter = args.language.as_deref();
 
     println!("🔍 Searching for projects in: {}", args.path);
@@ -245,14 +293,17 @@ fn main() {
 
     let selection = Select::new("Select a project to navigate to:", projects.clone())
         .with_page_size(15)
+        .with_vim_mode(true)
         .prompt();
 
     match selection {
         Ok(project) => {
-            println!("\n📁 Selected: {}", project.name);
-            println!("   Path: {}", project.path);
-            println!("\n💡 To navigate to this directory, run:");
-            println!("   cd {}", project.path);
+            let mut table = Table::new();
+            table.set_header(vec!["Property", "Value"]);
+            table.add_row(vec!["📁 Name", &project.name]);
+            table.add_row(vec!["📂 Path", &project.path]);
+            table.add_row(vec!["💡 Command", &format!("cd {}", project.path)]);
+            println!("\n{}\n", table);
 
             // Try to copy to clipboard if xclip is available
             let cd_cmd = format!("cd {}", project.path);
