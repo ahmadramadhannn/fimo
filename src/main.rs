@@ -1,7 +1,29 @@
+use anyhow::Result;
 use clap::Parser;
-use comfy_table::Table;
-use inquire::Select;
-use std::{path::Path, process::Command};
+use crossterm::{
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use fuzzy_matcher::skim::SkimMatcherV2;
+use fuzzy_matcher::FuzzyMatcher;
+use ratatui::{
+    backend::{Backend, CrosstermBackend},
+    layout::{Constraint, Direction, Layout},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    Frame, Terminal,
+};
+use std::{
+    collections::HashSet,
+    io,
+    path::Path,
+    process::Command,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 use walkdir::WalkDir;
 
 /// Directories to skip during search
@@ -104,7 +126,6 @@ const PROJECT_TYPES: &[ProjectType] = &[
     },
 ];
 
-/// Discovered project info
 #[derive(Debug, Clone)]
 struct Project {
     name: String,
@@ -133,12 +154,6 @@ impl Project {
     }
 }
 
-impl std::fmt::Display for Project {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}  {}", self.language_icon(), self.name)
-    }
-}
-
 #[derive(Parser, Debug)]
 #[command(name = "fimo")]
 #[command(version, about = "Find projects by language in your directories")]
@@ -156,10 +171,6 @@ struct Args {
     /// Search without excluding common directories (node_modules, target, .git, etc.)
     #[arg(long)]
     no_excluded: bool,
-
-    /// Show language icons mapping and exit
-    #[arg(long)]
-    show_icons: bool,
 }
 
 fn should_skip_dir(dir_name: &str) -> bool {
@@ -169,15 +180,13 @@ fn should_skip_dir(dir_name: &str) -> bool {
 fn detect_project(path: &Path, filename: &str) -> Option<Project> {
     for pt in PROJECT_TYPES {
         let matches = if pt.marker.starts_with('*') {
-            // Handle glob patterns like *.csproj
-            let ext = &pt.marker[1..]; // ".csproj"
+            let ext = &pt.marker[1..];
             filename.ends_with(ext)
         } else {
             filename == pt.marker
         };
 
         if matches {
-            // Get the project directory (parent of the marker file)
             let project_path = path.parent()?;
             let project_name = project_path
                 .file_name()
@@ -195,134 +204,314 @@ fn detect_project(path: &Path, filename: &str) -> Option<Project> {
     None
 }
 
-fn find_projects(
-    search_path: &str,
-    language_filter: Option<&str>,
-    no_excluded_filter: bool,
-) -> Vec<Project> {
-    let mut projects: Vec<Project> = Vec::new();
-    let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+struct App {
+    all_projects: Vec<Project>,
+    filtered_projects: Vec<(i64, Project)>,
+    list_state: ListState,
+    input: String,
+    search_path: String,
+    searching_complete: bool,
+}
 
-    let walker = WalkDir::new(search_path).into_iter().filter_entry(|e| {
-        if no_excluded_filter {
-            return true;
+impl App {
+    fn new(search_path: String) -> App {
+        App {
+            all_projects: Vec::new(),
+            filtered_projects: Vec::new(),
+            list_state: ListState::default(),
+            input: String::new(),
+            search_path,
+            searching_complete: false,
         }
-        // Skip excluded directories
-        if e.file_type().is_dir() {
-            if let Some(name) = e.file_name().to_str() {
-                return !should_skip_dir(name);
+    }
+
+    fn update_filter(&mut self) {
+        let matcher = SkimMatcherV2::default();
+        if self.input.is_empty() {
+            self.filtered_projects = self
+                .all_projects
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, p)| (-(i as i64), p)) // Keep original order if no input
+                .collect();
+        } else {
+            let mut matches: Vec<(i64, Project)> = self
+                .all_projects
+                .iter()
+                .filter_map(|p| {
+                    let score = matcher.fuzzy_match(&p.name, &self.input)?;
+                    Some((score, p.clone()))
+                })
+                .collect();
+            matches.sort_by(|a, b| b.0.cmp(&a.0));
+            self.filtered_projects = matches;
+        }
+
+        if self.filtered_projects.is_empty() {
+            self.list_state.select(None);
+        } else {
+            let current_selected = self.list_state.selected().unwrap_or(0);
+            if current_selected >= self.filtered_projects.len() {
+                self.list_state.select(Some(self.filtered_projects.len().saturating_sub(1)));
+            } else {
+                self.list_state.select(Some(current_selected));
             }
         }
-        true
-    });
+    }
 
-    for entry in walker.filter_map(|e| e.ok()) {
-        if entry.file_type().is_file() {
-            if let Some(filename) = entry.file_name().to_str() {
-                if let Some(project) = detect_project(entry.path(), filename) {
-                    // Apply language filter if specified
-                    if let Some(lang) = language_filter {
-                        if project.language != lang.to_lowercase() {
-                            continue;
+    fn next(&mut self) {
+        if self.filtered_projects.is_empty() {
+            return;
+        }
+        let i = match self.list_state.selected() {
+            Some(i) => {
+                if i >= self.filtered_projects.len() - 1 {
+                    0
+                } else {
+                    i + 1
+                }
+            }
+            None => 0,
+        };
+        self.list_state.select(Some(i));
+    }
+
+    fn previous(&mut self) {
+        if self.filtered_projects.is_empty() {
+            return;
+        }
+        let i = match self.list_state.selected() {
+            Some(i) => {
+                if i == 0 {
+                    self.filtered_projects.len() - 1
+                } else {
+                    i - 1
+                }
+            }
+            None => 0,
+        };
+        self.list_state.select(Some(i));
+    }
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+
+    // Set up terminal
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    // Create app state
+    let mut app = App::new(args.path.clone());
+
+    // Channel for background project discovery
+    let (tx, rx) = mpsc::channel();
+    let search_path = args.path.clone();
+    let no_excluded = args.no_excluded;
+    let language_filter = args.language.clone();
+
+    thread::spawn(move || {
+        let mut seen_paths = HashSet::new();
+        let walker = WalkDir::new(&search_path).into_iter().filter_entry(|e| {
+            if no_excluded {
+                return true;
+            }
+            if e.file_type().is_dir() {
+                if let Some(name) = e.file_name().to_str() {
+                    return !should_skip_dir(name);
+                }
+            }
+            true
+        });
+
+        for entry in walker.filter_map(|e| e.ok()) {
+            if entry.file_type().is_file() {
+                if let Some(filename) = entry.file_name().to_str() {
+                    if let Some(project) = detect_project(entry.path(), filename) {
+                        if let Some(ref lang) = language_filter {
+                            if project.language != lang.to_lowercase() {
+                                continue;
+                            }
                         }
-                    }
-
-                    // Avoid duplicate projects (same path)
-                    if seen_paths.insert(project.path.clone()) {
-                        projects.push(project);
+                        if seen_paths.insert(project.path.clone()) {
+                            if tx.send(Some(project)).is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             }
         }
-    }
-
-    // Sort by language, then by name
-    projects.sort_by(|a, b| {
-        a.language
-            .cmp(&b.language)
-            .then_with(|| a.name.cmp(&b.name))
+        let _ = tx.send(None); // Sentinel for "done"
     });
 
-    projects
+    let res = run_app(&mut terminal, &mut app, rx);
+
+    // Restore terminal
+    disable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
+    terminal.show_cursor()?;
+
+    if let Ok(Some(project)) = res {
+        // Clear terminal after exit
+        print!("\x1B[2J\x1B[1;1H");
+        
+        // Output the path for potential shell usage
+        println!("{}", project.path);
+        
+        // Copy to clipboard if possible
+        let cd_cmd = format!("cd {}", project.path);
+        let _ = Command::new("xclip")
+            .args(["-selection", "clipboard"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(stdin) = child.stdin.as_mut() {
+                    stdin.write_all(cd_cmd.as_bytes())?;
+                }
+                child.wait()
+            });
+    }
+
+    Ok(())
 }
 
-fn main() {
-    let args = Args::parse();
+fn run_app<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    rx: mpsc::Receiver<Option<Project>>,
+) -> Result<Option<Project>> 
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let tick_rate = Duration::from_millis(16); // ~60fps for smooth updates
+    let mut last_tick = Instant::now();
 
-    if args.show_icons {
-        println!("📋 Language Icon Mapping:\n");
-        let icons = vec![
-            ("🦀", "Rust"),
-            ("🐹", "Go"),
-            ("🐍", "Python"),
-            ("⬢", "Node.js"),
-            ("☕", "Java"),
-            ("🟦", ".NET"),
-            ("🐘", "PHP"),
-            ("💎", "Ruby"),
-            ("🐦", "Flutter"),
-            ("⚙️", "C++"),
-            ("🔷", "C#"),
-            ("💧", "Elixir"),
-            ("⚡", "Zig"),
-            ("📦", "Other"),
-        ];
-        for (icon, lang) in icons {
-            println!("  {} → {}", icon, lang);
-        }
-        println!();
-        return;
-    }
+    loop {
+        terminal.draw(|f| ui(f, app))?;
 
-    let language_filter = args.language.as_deref();
-
-    println!("🔍 Searching for projects in: {}", args.path);
-    if let Some(lang) = language_filter {
-        println!("   Filtering by language: {}", lang);
-    }
-    println!();
-
-    let projects = find_projects(&args.path, language_filter, args.no_excluded);
-
-    if projects.is_empty() {
-        println!("No projects found.");
-        return;
-    }
-
-    println!("Found {} project(s):\n", projects.len());
-
-    let selection = Select::new("Select a project to navigate to:", projects.clone())
-        .with_page_size(15)
-        .with_vim_mode(true)
-        .prompt();
-
-    match selection {
-        Ok(project) => {
-            let mut table = Table::new();
-            table.set_header(vec!["Property", "Value"]);
-            table.add_row(vec!["📁 Name", &project.name]);
-            table.add_row(vec!["📂 Path", &project.path]);
-            table.add_row(vec!["💡 Command", &format!("cd {}", project.path)]);
-            println!("\n{}\n", table);
-
-            // Try to copy to clipboard if xclip is available
-            let cd_cmd = format!("cd {}", project.path);
-            if Command::new("xclip")
-                .args(["-selection", "clipboard"])
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .and_then(|mut child| {
-                    use std::io::Write;
-                    if let Some(stdin) = child.stdin.as_mut() {
-                        stdin.write_all(cd_cmd.as_bytes())?;
-                    }
-                    child.wait()
-                })
-                .is_ok()
-            {
-                println!("\n📋 Command copied to clipboard!");
+        // Process new projects from background thread
+        let mut got_new = false;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                Some(project) => {
+                    app.all_projects.push(project);
+                    got_new = true;
+                }
+                None => {
+                    app.searching_complete = true;
+                }
             }
         }
-        Err(_) => println!("Selection cancelled."),
+        if got_new {
+            app.update_filter();
+        }
+
+        let timeout = tick_rate
+            .checked_sub(last_tick.elapsed())
+            .unwrap_or_else(|| Duration::from_secs(0));
+
+        if event::poll(timeout)? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press {
+                    match key.code {
+                        KeyCode::Esc => return Ok(None),
+                        KeyCode::Enter => {
+                            if let Some(i) = app.list_state.selected() {
+                                if let Some((_, project)) = app.filtered_projects.get(i) {
+                                    return Ok(Some(project.clone()));
+                                }
+                            }
+                        }
+                        KeyCode::Down => app.next(),
+                        KeyCode::Up => app.previous(),
+                        KeyCode::Backspace => {
+                            app.input.pop();
+                            app.update_filter();
+                        }
+                        KeyCode::Char(c) => {
+                            app.input.push(c);
+                            app.update_filter();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if last_tick.elapsed() >= tick_rate {
+            last_tick = Instant::now();
+        }
     }
+}
+
+fn ui(f: &mut Frame, app: &mut App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(3),
+            Constraint::Length(3),
+        ])
+        .split(f.area());
+
+    // List of projects
+    let items: Vec<ListItem> = app
+        .filtered_projects
+        .iter()
+        .map(|(_, p)| {
+            let content = Line::from(vec![
+                Span::styled(format!(" {} ", p.language_icon()), Style::default()),
+                Span::styled(format!("{:<20}", p.name), Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  {}", p.path), Style::default().fg(Color::DarkGray)),
+            ]);
+            ListItem::new(content)
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL).title(" Projects "))
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(40, 40, 40))
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol(">> ");
+
+    f.render_stateful_widget(list, chunks[0], &mut app.list_state);
+
+    // Search bar
+    let status = if app.searching_complete {
+        format!("{} projects", app.all_projects.len())
+    } else {
+        format!("Searching... {} found", app.all_projects.len())
+    };
+
+    let search_block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" Search in {} ( {} ) ", app.search_path, status));
+    
+    let search_text = Paragraph::new(Line::from(vec![
+        Span::styled("> ", Style::default().fg(Color::Yellow)),
+        Span::raw(&app.input),
+    ]))
+    .block(search_block);
+    
+    f.render_widget(search_text, chunks[1]);
+
+    // Footer / Help
+    let help_text = Paragraph::new("↑/↓: Navigate | Enter: Select | Esc: Quit | Type to Filter")
+        .block(Block::default().borders(Borders::ALL))
+        .style(Style::default().fg(Color::Cyan));
+    f.render_widget(help_text, chunks[2]);
 }
