@@ -16,7 +16,7 @@ use ratatui::{
     Frame, Terminal,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
     path::Path,
     process::Command,
@@ -211,6 +211,10 @@ struct App {
     input: String,
     search_path: String,
     searching_complete: bool,
+    language_filter: Option<String>,
+    language_counts: HashMap<String, usize>,
+    language_mode: bool,
+    language_input: String,
 }
 
 impl App {
@@ -222,23 +226,31 @@ impl App {
             input: String::new(),
             search_path,
             searching_complete: false,
+            language_filter: None,
+            language_counts: HashMap::new(),
+            language_mode: false,
+            language_input: String::new(),
         }
     }
 
     fn update_filter(&mut self) {
         let matcher = SkimMatcherV2::default();
+        let projects: Vec<&Project> = if let Some(ref lang) = self.language_filter {
+            self.all_projects.iter().filter(|p| &p.language == lang).collect()
+        } else {
+            self.all_projects.iter().collect()
+        };
+
         if self.input.is_empty() {
-            self.filtered_projects = self
-                .all_projects
-                .iter()
+            self.filtered_projects = projects
+                .into_iter()
                 .cloned()
                 .enumerate()
                 .map(|(i, p)| (-(i as i64), p)) // Keep original order if no input
                 .collect();
         } else {
-            let mut matches: Vec<(i64, Project)> = self
-                .all_projects
-                .iter()
+            let mut matches: Vec<(i64, Project)> = projects
+                .into_iter()
                 .filter_map(|p| {
                     let score = matcher.fuzzy_match(&p.name, &self.input)?;
                     Some((score, p.clone()))
@@ -258,6 +270,21 @@ impl App {
                 self.list_state.select(Some(current_selected));
             }
         }
+    }
+
+    fn toggle_language_mode(&mut self) {
+        self.language_mode = !self.language_mode;
+        if self.language_mode {
+            self.language_input = self.language_filter.clone().unwrap_or_default();
+        } else {
+            self.language_filter = if self.language_input.is_empty() {
+                None
+            } else {
+                Some(self.language_input.clone())
+            };
+            self.language_input.clear();
+        }
+        self.update_filter();
     }
 
     fn next(&mut self) {
@@ -293,6 +320,7 @@ impl App {
         };
         self.list_state.select(Some(i));
     }
+
 }
 
 fn main() -> Result<()> {
@@ -404,6 +432,7 @@ where
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 Some(project) => {
+                    *app.language_counts.entry(project.language.clone()).or_insert(0) += 1;
                     app.all_projects.push(project);
                     got_new = true;
                 }
@@ -424,9 +453,18 @@ where
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
                     match key.code {
-                        KeyCode::Esc => return Ok(None),
+                        KeyCode::Esc => {
+                            if app.language_mode {
+                                app.toggle_language_mode();
+                            } else {
+                                return Ok(None);
+                            }
+                        }
+                        KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(None),
                         KeyCode::Enter => {
-                            if let Some(i) = app.list_state.selected() {
+                            if app.language_mode {
+                                app.toggle_language_mode();
+                            } else if let Some(i) = app.list_state.selected() {
                                 if let Some((_, project)) = app.filtered_projects.get(i) {
                                     return Ok(Some(project.clone()));
                                 }
@@ -435,12 +473,22 @@ where
                         KeyCode::Down => app.next(),
                         KeyCode::Up => app.previous(),
                         KeyCode::Backspace => {
-                            app.input.pop();
-                            app.update_filter();
+                            if app.language_mode {
+                                app.language_input.pop();
+                            } else {
+                                app.input.pop();
+                                app.update_filter();
+                            }
                         }
                         KeyCode::Char(c) => {
-                            app.input.push(c);
-                            app.update_filter();
+                            if c == 'l' || c == 'L' {
+                                app.toggle_language_mode();
+                            } else if app.language_mode {
+                                app.language_input.push(c);
+                            } else {
+                                app.input.push(c);
+                                app.update_filter();
+                            }
                         }
                         _ => {}
                     }
@@ -492,25 +540,59 @@ fn ui(f: &mut Frame, app: &mut App) {
 
     // Search bar
     let status = if app.searching_complete {
-        format!("{} projects", app.all_projects.len())
+        let mut lang_breakdown: Vec<_> = app
+            .language_counts
+            .iter()
+            .map(|(lang, count)| format!("{}: {}", lang, count))
+            .collect();
+        lang_breakdown.sort();
+        let breakdown_str = if lang_breakdown.is_empty() {
+            format!("{} projects", app.all_projects.len())
+        } else {
+            format!(
+                "{} projects ({})",
+                app.all_projects.len(),
+                lang_breakdown.join(", ")
+            )
+        };
+        breakdown_str
     } else {
         format!("Searching... {} found", app.all_projects.len())
     };
 
+    let filter_indicator = if let Some(ref lang) = app.language_filter {
+        format!(" [Filter: {}]", lang)
+    } else {
+        String::new()
+    };
+
     let search_block = Block::default()
         .borders(Borders::ALL)
-        .title(format!(" Search in {} ( {} ) ", app.search_path, status));
+        .title(format!(" Search in {} ( {}{} ) ", app.search_path, status, filter_indicator));
     
-    let search_text = Paragraph::new(Line::from(vec![
-        Span::styled("> ", Style::default().fg(Color::Yellow)),
-        Span::raw(&app.input),
-    ]))
-    .block(search_block);
+    let search_text = if app.language_mode {
+        Paragraph::new(Line::from(vec![
+            Span::styled("Filter: ", Style::default().fg(Color::Yellow)),
+            Span::raw(&app.language_input),
+        ]))
+        .block(search_block)
+    } else {
+        Paragraph::new(Line::from(vec![
+            Span::styled("> ", Style::default().fg(Color::Yellow)),
+            Span::raw(&app.input),
+        ]))
+        .block(search_block)
+    };
     
     f.render_widget(search_text, chunks[1]);
 
     // Footer / Help
-    let help_text = Paragraph::new("↑/↓: Navigate | Enter: Select | Esc: Quit | Type to Filter")
+    let help_text = if app.language_mode {
+        "Enter: Apply Filter | Esc: Cancel | Type language name"
+    } else {
+        "Up/Down: Navigate | Enter: Select | Esc/q: Quit | l: Filter by Language | Type to Filter"
+    };
+    let help_text = Paragraph::new(help_text)
         .block(Block::default().borders(Borders::ALL))
         .style(Style::default().fg(Color::Cyan));
     f.render_widget(help_text, chunks[2]);
