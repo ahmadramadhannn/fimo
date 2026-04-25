@@ -17,13 +17,15 @@ use ratatui::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    fs,
     io,
     path::Path,
     process::Command,
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
+use chrono::{DateTime, Local};
 use walkdir::WalkDir;
 
 /// Directories to skip during search
@@ -131,6 +133,9 @@ struct Project {
     name: String,
     path: String,
     language: String,
+    creation_date: SystemTime,
+    last_commit_date: Option<SystemTime>,
+    last_commit_message: String,
 }
 
 impl Project {
@@ -177,6 +182,86 @@ fn should_skip_dir(dir_name: &str) -> bool {
     EXCLUDED_DIRS.iter().any(|excluded| *excluded == dir_name)
 }
 
+fn get_folder_creation_date(path: &Path) -> SystemTime {
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            // Try to get created time, fall back to modified time on systems that don't support created
+            metadata.created()
+                .or_else(|_| metadata.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        }
+        Err(_) => SystemTime::UNIX_EPOCH,
+    }
+}
+
+fn get_last_commit_date(path: &Path) -> Option<SystemTime> {
+    let output = Command::new("git")
+        .args(["-C", &path.to_string_lossy(), "log", "-1", "--pretty=%ct"])
+        .output();
+    
+    match output {
+        Ok(output) => {
+            if output.status.success() {
+                let timestamp_str = String::from_utf8_lossy(&output.stdout);
+                let timestamp_str = timestamp_str.trim();
+                timestamp_str.parse::<i64>().ok().map(|ts| {
+                    SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64)
+                })
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+fn get_last_commit_message(path: &Path) -> String {
+    let output = Command::new("git")
+        .args(["-C", &path.to_string_lossy(), "log", "-1", "--pretty=%s"])
+        .output();
+    
+    match output {
+        Ok(output) => {
+            if output.status.success() {
+                let message = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if message.len() > 25 {
+                    format!("{}...", &message[..22])
+                } else {
+                    message
+                }
+            } else {
+                String::new()
+            }
+        }
+        Err(_) => String::new(),
+    }
+}
+
+fn format_time_ago(time: SystemTime) -> String {
+    match SystemTime::now().duration_since(time) {
+        Ok(duration) => {
+            let days = duration.as_secs() / 86400;
+            if days == 0 {
+                "today".to_string()
+            } else if days < 7 {
+                format!("{}d ago", days)
+            } else if days < 30 {
+                format!("{}w ago", days / 7)
+            } else if days < 365 {
+                format!("{}mo ago", days / 30)
+            } else {
+                format!("{}y ago", days / 365)
+            }
+        }
+        Err(_) => "unknown".to_string(),
+    }
+}
+
+fn format_date(time: SystemTime) -> String {
+    let datetime: DateTime<Local> = time.into();
+    datetime.format("%Y-%m-%d %H:%M").to_string()
+}
+
 fn detect_project(path: &Path, filename: &str) -> Option<Project> {
     for pt in PROJECT_TYPES {
         let matches = if pt.marker.starts_with('*') {
@@ -194,10 +279,17 @@ fn detect_project(path: &Path, filename: &str) -> Option<Project> {
                 .unwrap_or("unknown")
                 .to_string();
 
+            let creation_date = get_folder_creation_date(project_path);
+            let last_commit_date = get_last_commit_date(project_path);
+            let last_commit_message = get_last_commit_message(project_path);
+
             return Some(Project {
                 name: project_name,
                 path: project_path.to_string_lossy().to_string(),
                 language: pt.name.to_string(),
+                creation_date,
+                last_commit_date,
+                last_commit_message,
             });
         }
     }
@@ -517,10 +609,24 @@ fn ui(f: &mut Frame, app: &mut App) {
         .filtered_projects
         .iter()
         .map(|(_, p)| {
+            let created_str = format!("📁 {}", format_time_ago(p.creation_date));
+            
+            let last_commit_str = if let Some(commit_date) = p.last_commit_date {
+                let date_str = format_date(commit_date);
+                if p.last_commit_message.is_empty() {
+                    format!("🔧 {}", date_str)
+                } else {
+                    format!("🔧 {} {}", date_str, p.last_commit_message)
+                }
+            } else {
+                "not git repo".to_string()
+            };
+            
             let content = Line::from(vec![
                 Span::styled(format!(" {} ", p.language_icon()), Style::default()),
                 Span::styled(format!("{:<20}", p.name), Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(format!("  {}", p.path), Style::default().fg(Color::DarkGray)),
+                Span::styled(format!("  {:<12}", created_str), Style::default().fg(Color::Cyan)),
+                Span::styled(format!("  {}", last_commit_str), Style::default().fg(Color::DarkGray)),
             ]);
             ListItem::new(content)
         })
