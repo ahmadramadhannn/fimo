@@ -128,6 +128,25 @@ const PROJECT_TYPES: &[ProjectType] = &[
     },
 ];
 
+const BARE_PROJECT_TYPES: &[ProjectType] = &[
+    ProjectType {
+        name: "cpp",
+        marker: "Makefile",
+    },
+    ProjectType {
+        name: "cpp",
+        marker: "CMakeLists.txt",
+    },
+    ProjectType {
+        name: "c",
+        marker: "configure",
+    },
+    ProjectType {
+        name: "generic",
+        marker: ".fimo",
+    },
+];
+
 #[derive(Debug, Clone)]
 struct Project {
     name: String,
@@ -154,9 +173,18 @@ impl Project {
             "csharp" => "🔷",
             "elixir" => "💧",
             "zig" => "⚡",
+            "c" => "🔧",
+            "generic" => "📌",
+            "unknown" => "❓",
             _ => "📦",
         }
     }
+}
+
+#[derive(Debug, Clone)]
+enum DisplayEntry {
+    Header { name: String },
+    Project { score: i64, project: Project, is_grouped: bool },
 }
 
 #[derive(Parser, Debug)]
@@ -176,6 +204,10 @@ struct Args {
     /// Search without excluding common directories (node_modules, target, .git, etc.)
     #[arg(long)]
     no_excluded: bool,
+
+    /// Include bare/unmanaged projects (git repos, Makefile, CMakeLists.txt, .fimo markers)
+    #[arg(long)]
+    bare: bool,
 }
 
 fn should_skip_dir(dir_name: &str) -> bool {
@@ -296,9 +328,36 @@ fn detect_project(path: &Path, filename: &str) -> Option<Project> {
     None
 }
 
+fn detect_bare_project(path: &Path, filename: &str) -> Option<Project> {
+    for pt in BARE_PROJECT_TYPES {
+        if filename == pt.marker {
+            let project_path = path.parent()?;
+            let project_name = project_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+
+            let creation_date = get_folder_creation_date(project_path);
+            let last_commit_date = get_last_commit_date(project_path);
+            let last_commit_message = get_last_commit_message(project_path);
+
+            return Some(Project {
+                name: project_name,
+                path: project_path.to_string_lossy().to_string(),
+                language: pt.name.to_string(),
+                creation_date,
+                last_commit_date,
+                last_commit_message,
+            });
+        }
+    }
+    None
+}
+
 struct App {
     all_projects: Vec<Project>,
-    filtered_projects: Vec<(i64, Project)>,
+    filtered_entries: Vec<DisplayEntry>,
     list_state: ListState,
     input: String,
     search_path: String,
@@ -313,7 +372,7 @@ impl App {
     fn new(search_path: String) -> App {
         App {
             all_projects: Vec::new(),
-            filtered_projects: Vec::new(),
+            filtered_entries: Vec::new(),
             list_state: ListState::default(),
             input: String::new(),
             search_path,
@@ -333,13 +392,8 @@ impl App {
             self.all_projects.iter().collect()
         };
 
-        if self.input.is_empty() {
-            self.filtered_projects = projects
-                .into_iter()
-                .cloned()
-                .enumerate()
-                .map(|(i, p)| (-(i as i64), p)) // Keep original order if no input
-                .collect();
+        let mut matched_projects: Vec<(i64, Project)> = if self.input.is_empty() {
+            projects.into_iter().cloned().enumerate().map(|(i, p)| (-(i as i64), p)).collect()
         } else {
             let mut matches: Vec<(i64, Project)> = projects
                 .into_iter()
@@ -349,19 +403,70 @@ impl App {
                 })
                 .collect();
             matches.sort_by(|a, b| b.0.cmp(&a.0));
-            self.filtered_projects = matches;
+            matches
+        };
+
+        // Sort by parent path for consistent tree grouping
+        matched_projects.sort_by(|a, b| {
+            let parent_a = Path::new(&a.1.path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let parent_b = Path::new(&b.1.path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            parent_a.cmp(&parent_b).then(a.1.name.cmp(&b.1.name))
+        });
+
+        // Count projects per parent
+        let mut parent_counts: HashMap<String, usize> = HashMap::new();
+        for (_, p) in &matched_projects {
+            if let Some(parent) = Path::new(&p.path).parent() {
+                let parent_str = parent.to_string_lossy().to_string();
+                *parent_counts.entry(parent_str).or_insert(0) += 1;
+            }
         }
 
-        if self.filtered_projects.is_empty() {
+        // Build tree entries
+        let mut entries = Vec::new();
+        let mut last_parent: Option<String> = None;
+        for (score, p) in matched_projects {
+            let parent_str = Path::new(&p.path)
+                .parent()
+                .map(|par| par.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let count = parent_counts.get(&parent_str).copied().unwrap_or(0);
+
+            if count > 1 && last_parent.as_ref() != Some(&parent_str) {
+                if let Some(parent_path) = Path::new(&p.path).parent() {
+                    if let Some(parent_name) = parent_path.file_name().and_then(|n| n.to_str()) {
+                        entries.push(DisplayEntry::Header {
+                            name: parent_name.to_string(),
+                        });
+                    }
+                }
+                last_parent = Some(parent_str);
+            }
+            entries.push(DisplayEntry::Project { score, project: p, is_grouped: count > 1 });
+        }
+
+        self.filtered_entries = entries;
+
+        if self.filtered_entries.is_empty() {
             self.list_state.select(None);
         } else {
             let current_selected = self.list_state.selected().unwrap_or(0);
-            if current_selected >= self.filtered_projects.len() {
-                self.list_state.select(Some(self.filtered_projects.len().saturating_sub(1)));
-            } else {
-                self.list_state.select(Some(current_selected));
+            if current_selected >= self.filtered_entries.len() {
+                self.list_state.select(self.first_project_index());
+            } else if matches!(self.filtered_entries.get(current_selected), Some(DisplayEntry::Header { .. })) {
+                self.list_state.select(self.first_project_index());
             }
         }
+    }
+
+    fn first_project_index(&self) -> Option<usize> {
+        self.filtered_entries.iter().position(|e| matches!(e, DisplayEntry::Project { .. }))
     }
 
     fn toggle_language_mode(&mut self) {
@@ -380,35 +485,49 @@ impl App {
     }
 
     fn next(&mut self) {
-        if self.filtered_projects.is_empty() {
+        if self.filtered_entries.is_empty() {
             return;
         }
         let i = match self.list_state.selected() {
             Some(i) => {
-                if i >= self.filtered_projects.len() - 1 {
-                    0
-                } else {
-                    i + 1
+                let mut next = (i + 1) % self.filtered_entries.len();
+                while matches!(self.filtered_entries[next], DisplayEntry::Header { .. }) {
+                    next = (next + 1) % self.filtered_entries.len();
+                    if next == i {
+                        return;
+                    }
                 }
+                next
             }
-            None => 0,
+            None => self.first_project_index().unwrap_or(0),
         };
         self.list_state.select(Some(i));
     }
 
     fn previous(&mut self) {
-        if self.filtered_projects.is_empty() {
+        if self.filtered_entries.is_empty() {
             return;
         }
         let i = match self.list_state.selected() {
             Some(i) => {
-                if i == 0 {
-                    self.filtered_projects.len() - 1
+                let mut prev = if i == 0 {
+                    self.filtered_entries.len() - 1
                 } else {
                     i - 1
+                };
+                while matches!(self.filtered_entries[prev], DisplayEntry::Header { .. }) {
+                    prev = if prev == 0 {
+                        self.filtered_entries.len() - 1
+                    } else {
+                        prev - 1
+                    };
+                    if prev == i {
+                        return;
+                    }
                 }
+                prev
             }
-            None => 0,
+            None => self.first_project_index().unwrap_or(0),
         };
         self.list_state.select(Some(i));
     }
@@ -433,9 +552,12 @@ fn main() -> Result<()> {
     let search_path = args.path.clone();
     let no_excluded = args.no_excluded;
     let language_filter = args.language.clone();
+    let bare_mode = args.bare;
 
     thread::spawn(move || {
         let mut seen_paths = HashSet::new();
+        let mut bare_candidates: Vec<Project> = Vec::new();
+
         let walker = WalkDir::new(&search_path).into_iter().filter_entry(|e| {
             if no_excluded {
                 return true;
@@ -463,9 +585,61 @@ fn main() -> Result<()> {
                             }
                         }
                     }
+                    if bare_mode {
+                        if let Some(project) = detect_bare_project(entry.path(), filename) {
+                            bare_candidates.push(project);
+                        }
+                    }
+                }
+            } else if bare_mode && entry.file_type().is_dir() {
+                // Check for .git directory to detect bare git repos
+                if entry.file_name() == ".git" {
+                    if let Some(project_path) = entry.path().parent() {
+                        let project_path_str = project_path.to_string_lossy().to_string();
+                        if !seen_paths.contains(&project_path_str) {
+                            let project_name = project_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("unknown")
+                                .to_string();
+
+                            let creation_date = get_folder_creation_date(project_path);
+                            let last_commit_date = get_last_commit_date(project_path);
+                            let last_commit_message = get_last_commit_message(project_path);
+
+                            bare_candidates.push(Project {
+                                name: project_name,
+                                path: project_path_str,
+                                language: "unknown".to_string(),
+                                creation_date,
+                                last_commit_date,
+                                last_commit_message,
+                            });
+                        }
+                    }
                 }
             }
         }
+
+        // Send bare candidates that weren't already found by regular markers
+        if bare_mode {
+            for project in bare_candidates {
+                if seen_paths.insert(project.path.clone()) {
+                    if let Some(ref lang) = language_filter {
+                        if project.language != lang.to_lowercase() && lang.to_lowercase() != "unknown" {
+                            // Allow bare projects to pass if no language filter,
+                            // or if filter matches the bare project's language
+                            // For .git "unknown" projects, only show when no filter or "unknown" filter
+                            continue;
+                        }
+                    }
+                    if tx.send(Some(project)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+
         let _ = tx.send(None); // Sentinel for "done"
     });
 
@@ -530,6 +704,7 @@ where
                 }
                 None => {
                     app.searching_complete = true;
+                    app.update_filter();
                 }
             }
         }
@@ -557,7 +732,7 @@ where
                             if app.language_mode {
                                 app.toggle_language_mode();
                             } else if let Some(i) = app.list_state.selected() {
-                                if let Some((_, project)) = app.filtered_projects.get(i) {
+                                if let Some(DisplayEntry::Project { project, .. }) = app.filtered_entries.get(i) {
                                     return Ok(Some(project.clone()));
                                 }
                             }
@@ -606,29 +781,42 @@ fn ui(f: &mut Frame, app: &mut App) {
 
     // List of projects
     let items: Vec<ListItem> = app
-        .filtered_projects
+        .filtered_entries
         .iter()
-        .map(|(_, p)| {
-            let created_str = format!("📁 {}", format_time_ago(p.creation_date));
-            
-            let last_commit_str = if let Some(commit_date) = p.last_commit_date {
-                let date_str = format_date(commit_date);
-                if p.last_commit_message.is_empty() {
-                    format!("🔧 {}", date_str)
-                } else {
-                    format!("🔧 {} {}", date_str, p.last_commit_message)
+        .map(|entry| {
+            match entry {
+                DisplayEntry::Header { name } => {
+                    let content = Line::from(vec![
+                        Span::styled("📁 ", Style::default().fg(Color::Yellow)),
+                        Span::styled(format!("{}/", name), Style::default().add_modifier(Modifier::BOLD).fg(Color::Yellow)),
+                    ]);
+                    ListItem::new(content)
                 }
-            } else {
-                "not git repo".to_string()
-            };
-            
-            let content = Line::from(vec![
-                Span::styled(format!(" {} ", p.language_icon()), Style::default()),
-                Span::styled(format!("{:<20}", p.name), Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(format!("  {:<12}", created_str), Style::default().fg(Color::Cyan)),
-                Span::styled(format!("  {}", last_commit_str), Style::default().fg(Color::DarkGray)),
-            ]);
-            ListItem::new(content)
+                DisplayEntry::Project { project: p, is_grouped, .. } => {
+                    let indent = if *is_grouped { "    " } else { "" };
+                    let created_str = format!("📁 {}", format_time_ago(p.creation_date));
+                    
+                    let last_commit_str = if let Some(commit_date) = p.last_commit_date {
+                        let date_str = format_date(commit_date);
+                        if p.last_commit_message.is_empty() {
+                            format!("🔧 {}", date_str)
+                        } else {
+                            format!("🔧 {} {}", date_str, p.last_commit_message)
+                        }
+                    } else {
+                        "not git repo".to_string()
+                    };
+                    
+                    let content = Line::from(vec![
+                        Span::raw(indent),
+                        Span::styled(format!(" {} ", p.language_icon()), Style::default()),
+                        Span::styled(format!("{:<25}", p.name), Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("  {:<12}", created_str), Style::default().fg(Color::Cyan)),
+                        Span::styled(format!("  {}", last_commit_str), Style::default().fg(Color::DarkGray)),
+                    ]);
+                    ListItem::new(content)
+                }
+            }
         })
         .collect();
 
