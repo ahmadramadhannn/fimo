@@ -25,7 +25,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use walkdir::WalkDir;
 
 /// Directories to skip during search
@@ -154,6 +154,7 @@ struct Project {
     language: String,
     creation_date: SystemTime,
     last_commit_date: Option<SystemTime>,
+    initial_commit_date: Option<SystemTime>,
     last_commit_message: String,
 }
 
@@ -190,6 +191,37 @@ enum DisplayEntry {
 #[derive(Parser, Debug)]
 #[command(name = "fimo")]
 #[command(version, about = "Find projects by language in your directories")]
+#[command(after_long_help = "\
+\x1b[1;33mDate Formats:\x1b[0m
+  Relative:  7d (7 days ago), 3w (3 weeks ago), 2mo (2 months ago)
+  ISO date:  2025-06-01       (interpreted in local time)
+  RFC 3339:  2025-06-01T12:00:00Z
+
+\x1b[1;33mExamples:\x1b[0m
+  \x1b[1mShow all projects:\x1b[0m
+    fimo --path ~/projects
+
+  \x1b[1mFilter by language:\x1b[0m
+    fimo --language rust --path ~/projects
+
+  \x1b[1mProjects touched in the last 30 days:\x1b[0m
+    fimo --last-commit-since 30d --path ~/projects
+
+  \x1b[1mProjects NOT touched since 2025:\x1b[0m
+    fimo --last-commit-until 2025-01-01
+
+  \x1b[1mProjects created in the last 2 months:\x1b[0m
+    fimo --created-since 2mo --path ~/projects
+
+  \x1b[1mProjects first committed after a date:\x1b[0m
+    fimo --initial-commit-since 2025-06-01
+
+  \x1b[1mCombine filters (Rust projects touched recently):\x1b[0m
+    fimo --language rust --last-commit-since 2mo --path ~/projects
+
+  \x1b[1mInclude bare/unmanaged projects:\x1b[0m
+    fimo --bare --path ~/projects
+")]
 struct Args {
     /// Language/framework to search for (e.g., rust, go, node, python)
     /// Leave empty to show all projects
@@ -208,6 +240,30 @@ struct Args {
     /// Include bare/unmanaged projects (git repos, Makefile, CMakeLists.txt, .fimo markers)
     #[arg(long)]
     bare: bool,
+
+    /// Show projects last committed since this date
+    #[arg(long)]
+    last_commit_since: Option<String>,
+
+    /// Show projects last committed until this date
+    #[arg(long)]
+    last_commit_until: Option<String>,
+
+    /// Show projects initially committed since this date
+    #[arg(long)]
+    initial_commit_since: Option<String>,
+
+    /// Show projects initially committed until this date
+    #[arg(long)]
+    initial_commit_until: Option<String>,
+
+    /// Show projects created since this date
+    #[arg(long)]
+    created_since: Option<String>,
+
+    /// Show projects created until this date
+    #[arg(long)]
+    created_until: Option<String>,
 }
 
 fn should_skip_dir(dir_name: &str) -> bool {
@@ -239,6 +295,31 @@ fn get_last_commit_date(path: &Path) -> Option<SystemTime> {
                 timestamp_str.parse::<i64>().ok().map(|ts| {
                     SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64)
                 })
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+fn get_initial_commit_date(path: &Path) -> Option<SystemTime> {
+    let output = Command::new("git")
+        .args(["-C", &path.to_string_lossy(), "log", "--max-parents=0", "HEAD", "--format=%ct"])
+        .output();
+    
+    match output {
+        Ok(output) => {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(first_line) = stdout.lines().next() {
+                    let timestamp_str = first_line.trim();
+                    timestamp_str.parse::<i64>().ok().map(|ts| {
+                        SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64)
+                    })
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -294,6 +375,36 @@ fn format_date(time: SystemTime) -> String {
     datetime.format("%Y-%m-%d %H:%M").to_string()
 }
 
+fn parse_date(date_str: &str) -> Option<SystemTime> {
+    if let Some(days) = date_str.strip_suffix("d") {
+        if let Ok(d) = days.parse::<u64>() {
+            return Some(SystemTime::now() - Duration::from_secs(d * 86400));
+        }
+    } else if let Some(weeks) = date_str.strip_suffix("w") {
+        if let Ok(w) = weeks.parse::<u64>() {
+            return Some(SystemTime::now() - Duration::from_secs(w * 7 * 86400));
+        }
+    } else if let Some(months) = date_str.strip_suffix("mo") {
+        if let Ok(m) = months.parse::<u64>() {
+            return Some(SystemTime::now() - Duration::from_secs(m * 30 * 86400));
+        }
+    }
+
+    if let Ok(dt) = DateTime::parse_from_rfc3339(date_str) {
+        return Some(dt.into());
+    }
+
+    if let Ok(naive_date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+        if let Some(dt) = naive_date.and_hms_opt(0, 0, 0) {
+            if let Some(local_dt) = Local.from_local_datetime(&dt).single() {
+                return Some(local_dt.into());
+            }
+        }
+    }
+
+    None
+}
+
 fn detect_project(path: &Path, filename: &str) -> Option<Project> {
     for pt in PROJECT_TYPES {
         let matches = if pt.marker.starts_with('*') {
@@ -313,6 +424,7 @@ fn detect_project(path: &Path, filename: &str) -> Option<Project> {
 
             let creation_date = get_folder_creation_date(project_path);
             let last_commit_date = get_last_commit_date(project_path);
+            let initial_commit_date = get_initial_commit_date(project_path);
             let last_commit_message = get_last_commit_message(project_path);
 
             return Some(Project {
@@ -321,6 +433,7 @@ fn detect_project(path: &Path, filename: &str) -> Option<Project> {
                 language: pt.name.to_string(),
                 creation_date,
                 last_commit_date,
+                initial_commit_date,
                 last_commit_message,
             });
         }
@@ -340,6 +453,7 @@ fn detect_bare_project(path: &Path, filename: &str) -> Option<Project> {
 
             let creation_date = get_folder_creation_date(project_path);
             let last_commit_date = get_last_commit_date(project_path);
+            let initial_commit_date = get_initial_commit_date(project_path);
             let last_commit_message = get_last_commit_message(project_path);
 
             return Some(Project {
@@ -348,6 +462,7 @@ fn detect_bare_project(path: &Path, filename: &str) -> Option<Project> {
                 language: pt.name.to_string(),
                 creation_date,
                 last_commit_date,
+                initial_commit_date,
                 last_commit_message,
             });
         }
@@ -537,6 +652,25 @@ impl App {
 fn main() -> Result<()> {
     let args = Args::parse();
 
+    let parse_opt_date = |opt: &Option<String>| -> Result<Option<SystemTime>> {
+        if let Some(s) = opt {
+            if let Some(d) = parse_date(s) {
+                Ok(Some(d))
+            } else {
+                anyhow::bail!("Failed to parse date: {}", s);
+            }
+        } else {
+            Ok(None)
+        }
+    };
+
+    let last_commit_since = parse_opt_date(&args.last_commit_since)?;
+    let last_commit_until = parse_opt_date(&args.last_commit_until)?;
+    let initial_commit_since = parse_opt_date(&args.initial_commit_since)?;
+    let initial_commit_until = parse_opt_date(&args.initial_commit_until)?;
+    let created_since = parse_opt_date(&args.created_since)?;
+    let created_until = parse_opt_date(&args.created_until)?;
+
     // Set up terminal
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -574,6 +708,25 @@ fn main() -> Result<()> {
             if entry.file_type().is_file() {
                 if let Some(filename) = entry.file_name().to_str() {
                     if let Some(project) = detect_project(entry.path(), filename) {
+                        if let Some(since) = created_since {
+                            if project.creation_date < since { continue; }
+                        }
+                        if let Some(until) = created_until {
+                            if project.creation_date > until { continue; }
+                        }
+                        if let Some(since) = last_commit_since {
+                            if project.last_commit_date.map_or(true, |d| d < since) { continue; }
+                        }
+                        if let Some(until) = last_commit_until {
+                            if project.last_commit_date.map_or(true, |d| d > until) { continue; }
+                        }
+                        if let Some(since) = initial_commit_since {
+                            if project.initial_commit_date.map_or(true, |d| d < since) { continue; }
+                        }
+                        if let Some(until) = initial_commit_until {
+                            if project.initial_commit_date.map_or(true, |d| d > until) { continue; }
+                        }
+
                         if let Some(ref lang) = language_filter {
                             if project.language != lang.to_lowercase() {
                                 continue;
@@ -587,7 +740,29 @@ fn main() -> Result<()> {
                     }
                     if bare_mode {
                         if let Some(project) = detect_bare_project(entry.path(), filename) {
-                            bare_candidates.push(project);
+                            let mut skip = false;
+                            if let Some(since) = created_since {
+                                if project.creation_date < since { skip = true; }
+                            }
+                            if let Some(until) = created_until {
+                                if project.creation_date > until { skip = true; }
+                            }
+                            if let Some(since) = last_commit_since {
+                                if project.last_commit_date.map_or(true, |d| d < since) { skip = true; }
+                            }
+                            if let Some(until) = last_commit_until {
+                                if project.last_commit_date.map_or(true, |d| d > until) { skip = true; }
+                            }
+                            if let Some(since) = initial_commit_since {
+                                if project.initial_commit_date.map_or(true, |d| d < since) { skip = true; }
+                            }
+                            if let Some(until) = initial_commit_until {
+                                if project.initial_commit_date.map_or(true, |d| d > until) { skip = true; }
+                            }
+
+                            if !skip {
+                                bare_candidates.push(project);
+                            }
                         }
                     }
                 }
@@ -605,16 +780,40 @@ fn main() -> Result<()> {
 
                             let creation_date = get_folder_creation_date(project_path);
                             let last_commit_date = get_last_commit_date(project_path);
+                            let initial_commit_date = get_initial_commit_date(project_path);
                             let last_commit_message = get_last_commit_message(project_path);
 
-                            bare_candidates.push(Project {
-                                name: project_name,
-                                path: project_path_str,
-                                language: "unknown".to_string(),
-                                creation_date,
-                                last_commit_date,
-                                last_commit_message,
-                            });
+                            let mut skip = false;
+                            if let Some(since) = created_since {
+                                if creation_date < since { skip = true; }
+                            }
+                            if let Some(until) = created_until {
+                                if creation_date > until { skip = true; }
+                            }
+                            if let Some(since) = last_commit_since {
+                                if last_commit_date.map_or(true, |d| d < since) { skip = true; }
+                            }
+                            if let Some(until) = last_commit_until {
+                                if last_commit_date.map_or(true, |d| d > until) { skip = true; }
+                            }
+                            if let Some(since) = initial_commit_since {
+                                if initial_commit_date.map_or(true, |d| d < since) { skip = true; }
+                            }
+                            if let Some(until) = initial_commit_until {
+                                if initial_commit_date.map_or(true, |d| d > until) { skip = true; }
+                            }
+
+                            if !skip {
+                                bare_candidates.push(Project {
+                                    name: project_name,
+                                    path: project_path_str,
+                                    language: "unknown".to_string(),
+                                    creation_date,
+                                    last_commit_date,
+                                    initial_commit_date,
+                                    last_commit_message,
+                                });
+                            }
                         }
                     }
                 }
