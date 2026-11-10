@@ -2,6 +2,8 @@ use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
+use fimo_core::project::Project;
+use fimo_core::utils::{format_date, format_time_ago};
 use ratatui::{
     backend::Backend,
     layout::{Constraint, Direction, Layout},
@@ -16,9 +18,6 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
-
-use crate::project::Project;
-use crate::utils::{format_date, format_time_ago};
 
 #[derive(Debug, Clone)]
 pub enum DisplayEntry {
@@ -212,7 +211,7 @@ pub fn run_app<B: Backend>(
 where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    let tick_rate = Duration::from_millis(16); // ~60fps for smooth updates
+    let tick_rate = Duration::from_millis(16); // ~60fps
     let mut last_tick = Instant::now();
 
     loop {
@@ -257,7 +256,9 @@ where
                             if app.language_mode {
                                 app.toggle_language_mode();
                             } else if let Some(i) = app.list_state.selected() {
-                                if let Some(DisplayEntry::Project { project, .. }) = app.filtered_entries.get(i) {
+                                if let Some(DisplayEntry::Project { project, .. }) =
+                                    app.filtered_entries.get(i)
+                                {
                                     return Ok(Some(project.clone()));
                                 }
                             }
@@ -308,39 +309,51 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     let items: Vec<ListItem> = app
         .filtered_entries
         .iter()
-        .map(|entry| {
-            match entry {
-                DisplayEntry::Header { name } => {
-                    let content = Line::from(vec![
-                        Span::styled("📁 ", Style::default().fg(Color::Yellow)),
-                        Span::styled(format!("{}/", name), Style::default().add_modifier(Modifier::BOLD).fg(Color::Yellow)),
-                    ]);
-                    ListItem::new(content)
-                }
-                DisplayEntry::Project { project: p, is_grouped, .. } => {
-                    let indent = if *is_grouped { "    " } else { "" };
-                    let created_str = format!("📁 {}", format_time_ago(p.creation_date));
-                    
-                    let last_commit_str = if let Some(commit_date) = p.last_commit_date {
-                        let date_str = format_date(commit_date);
-                        if p.last_commit_message.is_empty() {
-                            format!("🔧 {}", date_str)
-                        } else {
-                            format!("🔧 {} {}", date_str, p.last_commit_message)
-                        }
+        .map(|entry| match entry {
+            DisplayEntry::Header { name } => {
+                let content = Line::from(vec![
+                    Span::styled("📁 ", Style::default().fg(Color::Yellow)),
+                    Span::styled(
+                        format!("{}/", name),
+                        Style::default()
+                            .add_modifier(Modifier::BOLD)
+                            .fg(Color::Yellow),
+                    ),
+                ]);
+                ListItem::new(content)
+            }
+            DisplayEntry::Project { project: p, is_grouped, .. } => {
+                let indent = if *is_grouped { "    " } else { "" };
+                let created_str = format!("📁 {}", format_time_ago(p.creation_date));
+
+                let last_commit_str = if let Some(commit_date) = p.last_commit_date {
+                    let date_str = format_date(commit_date);
+                    if p.last_commit_message.is_empty() {
+                        format!("🔧 {}", date_str)
                     } else {
-                        "not git repo".to_string()
-                    };
-                    
-                    let content = Line::from(vec![
-                        Span::raw(indent),
-                        Span::styled(format!(" {} ", p.language_icon()), Style::default()),
-                        Span::styled(format!("{:<25}", p.name), Style::default().add_modifier(Modifier::BOLD)),
-                        Span::styled(format!("  {:<12}", created_str), Style::default().fg(Color::Cyan)),
-                        Span::styled(format!("  {}", last_commit_str), Style::default().fg(Color::DarkGray)),
-                    ]);
-                    ListItem::new(content)
-                }
+                        format!("🔧 {} {}", date_str, p.last_commit_message)
+                    }
+                } else {
+                    "not git repo".to_string()
+                };
+
+                let content = Line::from(vec![
+                    Span::raw(indent),
+                    Span::styled(format!(" {} ", p.language_icon()), Style::default()),
+                    Span::styled(
+                        format!("{:<25}", p.name),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("  {:<12}", created_str),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                    Span::styled(
+                        format!("  {}", last_commit_str),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]);
+                ListItem::new(content)
             }
         })
         .collect();
@@ -385,10 +398,11 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         String::new()
     };
 
-    let search_block = Block::default()
-        .borders(Borders::ALL)
-        .title(format!(" Search in {} ( {}{} ) ", app.search_path, status, filter_indicator));
-    
+    let search_block = Block::default().borders(Borders::ALL).title(format!(
+        " Search in {} ( {}{} ) ",
+        app.search_path, status, filter_indicator
+    ));
+
     let search_text = if app.language_mode {
         Paragraph::new(Line::from(vec![
             Span::styled("Filter: ", Style::default().fg(Color::Yellow)),
@@ -402,7 +416,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         ]))
         .block(search_block)
     };
-    
+
     f.render_widget(search_text, chunks[1]);
 
     // Footer / Help

@@ -1,0 +1,10 @@
+[package]
+name = "fimo-core"
+version = "0.1.0"
+edition = "2024"
+description = "Core library for fimo: project detection, filtering, and discovery"
+
+[dependencies]
+walkdir = "2.5"
+anyhow = "1.0.102"
+chrono = "0.4"

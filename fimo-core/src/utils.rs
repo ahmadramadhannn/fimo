@@ -6,7 +6,7 @@ use std::{
 };
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 
-/// Directories to skip during search
+/// Directories to skip during search.
 pub const EXCLUDED_DIRS: &[&str] = &[
     "node_modules",
     "target",
@@ -39,12 +39,10 @@ pub fn should_skip_dir(dir_name: &str) -> bool {
 
 pub fn get_folder_creation_date(path: &Path) -> SystemTime {
     match fs::metadata(path) {
-        Ok(metadata) => {
-            // Try to get created time, fall back to modified time on systems that don't support created
-            metadata.created()
-                .or_else(|_| metadata.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH)
-        }
+        Ok(metadata) => metadata
+            .created()
+            .or_else(|_| metadata.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH),
         Err(_) => SystemTime::UNIX_EPOCH,
     }
 }
@@ -52,46 +50,41 @@ pub fn get_folder_creation_date(path: &Path) -> SystemTime {
 pub fn get_last_commit_date(path: &Path) -> Option<SystemTime> {
     let output = Command::new("git")
         .args(["-C", &path.to_string_lossy(), "log", "-1", "--pretty=%ct"])
-        .output();
-    
-    match output {
-        Ok(output) => {
-            if output.status.success() {
-                let timestamp_str = String::from_utf8_lossy(&output.stdout);
-                let timestamp_str = timestamp_str.trim();
-                timestamp_str.parse::<i64>().ok().map(|ts| {
-                    SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64)
-                })
-            } else {
-                None
-            }
-        }
-        Err(_) => None,
+        .output()
+        .ok()?;
+
+    if output.status.success() {
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .map(|ts| SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64))
+    } else {
+        None
     }
 }
 
 pub fn get_initial_commit_date(path: &Path) -> Option<SystemTime> {
     let output = Command::new("git")
-        .args(["-C", &path.to_string_lossy(), "log", "--max-parents=0", "HEAD", "--format=%ct"])
-        .output();
-    
-    match output {
-        Ok(output) => {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                if let Some(first_line) = stdout.lines().next() {
-                    let timestamp_str = first_line.trim();
-                    timestamp_str.parse::<i64>().ok().map(|ts| {
-                        SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64)
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-        Err(_) => None,
+        .args([
+            "-C",
+            &path.to_string_lossy(),
+            "log",
+            "--max-parents=0",
+            "HEAD",
+            "--format=%ct",
+        ])
+        .output()
+        .ok()?;
+
+    if output.status.success() {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .and_then(|line| line.trim().parse::<i64>().ok())
+            .map(|ts| SystemTime::UNIX_EPOCH + Duration::from_secs(ts as u64))
+    } else {
+        None
     }
 }
 
@@ -99,21 +92,17 @@ pub fn get_last_commit_message(path: &Path) -> String {
     let output = Command::new("git")
         .args(["-C", &path.to_string_lossy(), "log", "-1", "--pretty=%s"])
         .output();
-    
+
     match output {
-        Ok(output) => {
-            if output.status.success() {
-                let message = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if message.len() > 25 {
-                    format!("{}...", &message[..22])
-                } else {
-                    message
-                }
+        Ok(output) if output.status.success() => {
+            let message = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if message.len() > 25 {
+                format!("{}...", &message[..22])
             } else {
-                String::new()
+                message
             }
         }
-        Err(_) => String::new(),
+        _ => String::new(),
     }
 }
 
