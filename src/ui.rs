@@ -6,7 +6,7 @@ use fimo_core::project::Project;
 use fimo_core::utils::{format_date, format_time_ago};
 use ratatui::{
     backend::Backend,
-    layout::{Constraint, Direction, Layout},
+    layout::{Alignment, Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
@@ -25,6 +25,8 @@ pub enum DisplayEntry {
     Project { score: i64, project: Project, is_grouped: bool },
 }
 
+const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
 pub struct App {
     pub all_projects: Vec<Project>,
     pub filtered_entries: Vec<DisplayEntry>,
@@ -36,6 +38,7 @@ pub struct App {
     pub language_counts: HashMap<String, usize>,
     pub language_mode: bool,
     pub language_input: String,
+    pub tick: usize,
 }
 
 impl App {
@@ -51,6 +54,7 @@ impl App {
             language_counts: HashMap::new(),
             language_mode: false,
             language_input: String::new(),
+            tick: 0,
         }
     }
 
@@ -211,7 +215,7 @@ pub fn run_app<B: Backend>(
 where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    let tick_rate = Duration::from_millis(16); // ~60fps
+    let tick_rate = Duration::from_millis(80); // spinner advances ~12fps, smooth enough
     let mut last_tick = Instant::now();
 
     loop {
@@ -290,6 +294,7 @@ where
         }
 
         if last_tick.elapsed() >= tick_rate {
+            app.tick = app.tick.wrapping_add(1);
             last_tick = Instant::now();
         }
     }
@@ -305,70 +310,86 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         ])
         .split(f.area());
 
-    // List of projects
-    let items: Vec<ListItem> = app
-        .filtered_entries
-        .iter()
-        .map(|entry| match entry {
-            DisplayEntry::Header { name } => {
-                let content = Line::from(vec![
-                    Span::styled("📁 ", Style::default().fg(Color::Yellow)),
-                    Span::styled(
-                        format!("{}/", name),
-                        Style::default()
-                            .add_modifier(Modifier::BOLD)
-                            .fg(Color::Yellow),
-                    ),
-                ]);
-                ListItem::new(content)
-            }
-            DisplayEntry::Project { project: p, is_grouped, .. } => {
-                let indent = if *is_grouped { "    " } else { "" };
-                let created_str = format!("📁 {}", format_time_ago(p.creation_date));
+    // While still scanning and nothing has arrived yet, show a spinner.
+    if !app.searching_complete && app.filtered_entries.is_empty() {
+        let spinner = SPINNER_FRAMES[app.tick % SPINNER_FRAMES.len()];
+        let loading = Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!("{} Scanning...", spinner),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]))
+        .alignment(Alignment::Center)
+        .block(Block::default().borders(Borders::ALL).title(" Projects "));
+        f.render_widget(loading, chunks[0]);
+    } else {
+        // Normal project list
+        let items: Vec<ListItem> = app
+            .filtered_entries
+            .iter()
+            .map(|entry| match entry {
+                DisplayEntry::Header { name } => {
+                    let content = Line::from(vec![
+                        Span::styled("📁 ", Style::default().fg(Color::Yellow)),
+                        Span::styled(
+                            format!("{}/", name),
+                            Style::default()
+                                .add_modifier(Modifier::BOLD)
+                                .fg(Color::Yellow),
+                        ),
+                    ]);
+                    ListItem::new(content)
+                }
+                DisplayEntry::Project { project: p, is_grouped, .. } => {
+                    let indent = if *is_grouped { "    " } else { "" };
+                    let created_str = format!("📁 {}", format_time_ago(p.creation_date));
 
-                let last_commit_str = if let Some(commit_date) = p.last_commit_date {
-                    let date_str = format_date(commit_date);
-                    if p.last_commit_message.is_empty() {
-                        format!("🔧 {}", date_str)
+                    let last_commit_str = if let Some(commit_date) = p.last_commit_date {
+                        let date_str = format_date(commit_date);
+                        if p.last_commit_message.is_empty() {
+                            format!("🔧 {}", date_str)
+                        } else {
+                            format!("🔧 {} {}", date_str, p.last_commit_message)
+                        }
                     } else {
-                        format!("🔧 {} {}", date_str, p.last_commit_message)
-                    }
-                } else {
-                    "not git repo".to_string()
-                };
+                        "not git repo".to_string()
+                    };
 
-                let content = Line::from(vec![
-                    Span::raw(indent),
-                    Span::styled(format!(" {} ", p.language_icon()), Style::default()),
-                    Span::styled(
-                        format!("{:<25}", p.name),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("  {:<12}", created_str),
-                        Style::default().fg(Color::Cyan),
-                    ),
-                    Span::styled(
-                        format!("  {}", last_commit_str),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ]);
-                ListItem::new(content)
-            }
-        })
-        .collect();
+                    let content = Line::from(vec![
+                        Span::raw(indent),
+                        Span::styled(format!(" {} ", p.language_icon()), Style::default()),
+                        Span::styled(
+                            format!("{:<25}", p.name),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("  {:<12}", created_str),
+                            Style::default().fg(Color::Cyan),
+                        ),
+                        Span::styled(
+                            format!("  {}", last_commit_str),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ]);
+                    ListItem::new(content)
+                }
+            })
+            .collect();
 
-    let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(" Projects "))
-        .highlight_style(
-            Style::default()
-                .bg(Color::Rgb(40, 40, 40))
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol(">> ");
+        let list = List::new(items)
+            .block(Block::default().borders(Borders::ALL).title(" Projects "))
+            .highlight_style(
+                Style::default()
+                    .bg(Color::Rgb(40, 40, 40))
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol(">> ");
 
-    f.render_stateful_widget(list, chunks[0], &mut app.list_state);
+        f.render_stateful_widget(list, chunks[0], &mut app.list_state);
+    }
 
     // Search bar
     let status = if app.searching_complete {
