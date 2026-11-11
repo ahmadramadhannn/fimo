@@ -53,27 +53,33 @@ pub struct Args {
     #[arg(long)]
     pub bare: bool,
 
-    /// Show projects last committed since this date
-    #[arg(long)]
+    /// Show projects whose last commit is on or after DATE.
+    /// Accepts: 7d (days), 3w (weeks), 2mo (months), 2025-06-01, 2025-06-01T12:00:00Z
+    #[arg(long, value_name = "DATE")]
     pub last_commit_since: Option<String>,
 
-    /// Show projects last committed until this date
-    #[arg(long)]
+    /// Show projects whose last commit is on or before DATE.
+    /// Accepts: 7d (days), 3w (weeks), 2mo (months), 2025-06-01, 2025-06-01T12:00:00Z
+    #[arg(long, value_name = "DATE")]
     pub last_commit_until: Option<String>,
 
-    /// Show projects initially committed since this date
-    #[arg(long)]
+    /// Show projects whose initial commit is on or after DATE.
+    /// Accepts: 7d (days), 3w (weeks), 2mo (months), 2025-06-01, 2025-06-01T12:00:00Z
+    #[arg(long, value_name = "DATE")]
     pub initial_commit_since: Option<String>,
 
-    /// Show projects initially committed until this date
-    #[arg(long)]
+    /// Show projects whose initial commit is on or before DATE.
+    /// Accepts: 7d (days), 3w (weeks), 2mo (months), 2025-06-01, 2025-06-01T12:00:00Z
+    #[arg(long, value_name = "DATE")]
     pub initial_commit_until: Option<String>,
 
-    /// Show projects created since this date
-    #[arg(long)]
+    /// Show projects created (folder mtime) on or after DATE.
+    /// Accepts: 7d (days), 3w (weeks), 2mo (months), 2025-06-01, 2025-06-01T12:00:00Z
+    #[arg(long, value_name = "DATE")]
     pub created_since: Option<String>,
 
-    /// Show projects created until this date
-    #[arg(long)]
+    /// Show projects created (folder mtime) on or before DATE.
+    /// Accepts: 7d (days), 3w (weeks), 2mo (months), 2025-06-01, 2025-06-01T12:00:00Z
+    #[arg(long, value_name = "DATE")]
     pub created_until: Option<String>,
 }
