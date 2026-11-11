@@ -344,17 +344,17 @@ pub fn ui(f: &mut Frame, app: &mut App) {
                 }
                 DisplayEntry::Project { project: p, is_grouped, .. } => {
                     let indent = if *is_grouped { "    " } else { "" };
-                    let created_str = format!("📁 {}", format_time_ago(p.creation_date));
+                    let created_str = format!("created {}", format_time_ago(p.creation_date));
 
                     let last_commit_str = if let Some(commit_date) = p.last_commit_date {
                         let date_str = format_date(commit_date);
                         if p.last_commit_message.is_empty() {
-                            format!("🔧 {}", date_str)
+                            format!("commit {}", date_str)
                         } else {
-                            format!("🔧 {} {}", date_str, p.last_commit_message)
+                            format!("commit {}  {}", date_str, p.last_commit_message)
                         }
                     } else {
-                        "not git repo".to_string()
+                        "no commits".to_string()
                     };
 
                     let content = Line::from(vec![
