@@ -3,6 +3,7 @@ use std::{
     time::SystemTime,
 };
 
+use crate::filters::DateFilters;
 use crate::utils::{
     get_folder_creation_date,
     get_initial_commit_date,
@@ -77,7 +78,77 @@ impl Project {
     }
 }
 
-pub fn detect_project(path: &Path, filename: &str) -> Option<Project> {
+/// Build a [`Project`] for `project_path` with early-exit filtering.
+///
+/// Expensive git subprocesses are called one at a time; after each one the
+/// relevant filter bounds are checked so we bail out as soon as we know the
+/// project will be rejected — without making the remaining git calls.
+pub fn build_project_filtered(
+    project_path: &Path,
+    language: &str,
+    filters: &DateFilters,
+) -> Option<Project> {
+    let name = project_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let path = project_path.to_string_lossy().to_string();
+
+    // 1. Folder creation date — cheap fs::metadata call.
+    let creation_date = get_folder_creation_date(project_path);
+    if filters.created_since.is_some_and(|s| creation_date < s) {
+        return None;
+    }
+    if filters.created_until.is_some_and(|u| creation_date > u) {
+        return None;
+    }
+
+    // 2. Last commit date — first (and often only) git subprocess.
+    let last_commit_date = get_last_commit_date(project_path);
+    if filters
+        .last_commit_since
+        .is_some_and(|s| last_commit_date.map_or(true, |d| d < s))
+    {
+        return None;
+    }
+    if filters
+        .last_commit_until
+        .is_some_and(|u| last_commit_date.map_or(true, |d| d > u))
+    {
+        return None;
+    }
+
+    // 3. Initial commit date — second git subprocess, skipped if filter absent.
+    let initial_commit_date = get_initial_commit_date(project_path);
+    if filters
+        .initial_commit_since
+        .is_some_and(|s| initial_commit_date.map_or(true, |d| d < s))
+    {
+        return None;
+    }
+    if filters
+        .initial_commit_until
+        .is_some_and(|u| initial_commit_date.map_or(true, |d| d > u))
+    {
+        return None;
+    }
+
+    // 4. Last commit message — third git subprocess, only reached if all filters pass.
+    let last_commit_message = get_last_commit_message(project_path);
+
+    Some(Project {
+        name,
+        path,
+        language: language.to_string(),
+        creation_date,
+        last_commit_date,
+        initial_commit_date,
+        last_commit_message,
+    })
+}
+
+pub fn detect_project(path: &Path, filename: &str, filters: &DateFilters) -> Option<Project> {
     for pt in PROJECT_TYPES {
         let matches = if pt.marker.starts_with('*') {
             filename.ends_with(&pt.marker[1..])
@@ -87,41 +158,21 @@ pub fn detect_project(path: &Path, filename: &str) -> Option<Project> {
 
         if matches {
             let project_path = path.parent()?;
-            return Some(Project {
-                name: project_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("unknown")
-                    .to_string(),
-                path: project_path.to_string_lossy().to_string(),
-                language: pt.name.to_string(),
-                creation_date: get_folder_creation_date(project_path),
-                last_commit_date: get_last_commit_date(project_path),
-                initial_commit_date: get_initial_commit_date(project_path),
-                last_commit_message: get_last_commit_message(project_path),
-            });
+            return build_project_filtered(project_path, pt.name, filters);
         }
     }
     None
 }
 
-pub fn detect_bare_project(path: &Path, filename: &str) -> Option<Project> {
+pub fn detect_bare_project(
+    path: &Path,
+    filename: &str,
+    filters: &DateFilters,
+) -> Option<Project> {
     for pt in BARE_PROJECT_TYPES {
         if filename == pt.marker {
             let project_path = path.parent()?;
-            return Some(Project {
-                name: project_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("unknown")
-                    .to_string(),
-                path: project_path.to_string_lossy().to_string(),
-                language: pt.name.to_string(),
-                creation_date: get_folder_creation_date(project_path),
-                last_commit_date: get_last_commit_date(project_path),
-                initial_commit_date: get_initial_commit_date(project_path),
-                last_commit_message: get_last_commit_message(project_path),
-            });
+            return build_project_filtered(project_path, pt.name, filters);
         }
     }
     None

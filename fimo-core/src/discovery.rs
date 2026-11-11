@@ -4,12 +4,9 @@ use std::thread;
 
 use walkdir::WalkDir;
 
-use crate::filters::{passes_date_filters, DiscoveryConfig};
-use crate::project::{detect_bare_project, detect_project, Project};
-use crate::utils::{
-    get_folder_creation_date, get_initial_commit_date, get_last_commit_date,
-    get_last_commit_message, should_skip_dir,
-};
+use crate::filters::DiscoveryConfig;
+use crate::project::{build_project_filtered, detect_bare_project, detect_project, Project};
+use crate::utils::should_skip_dir;
 
 /// Spawns a background thread that walks the filesystem, detects projects, applies
 /// all date and language filters, and sends each matching [`Project`] through `tx`.
@@ -39,26 +36,26 @@ pub fn spawn_discovery(cfg: DiscoveryConfig, tx: mpsc::Sender<Option<Project>>) 
                     continue;
                 };
 
-                if let Some(project) = detect_project(entry.path(), filename) {
-                    if passes_date_filters(&project, &cfg.filters) {
-                        if let Some(ref lang) = cfg.language_filter {
-                            if project.language != lang.to_lowercase() {
-                                continue;
-                            }
+                // detect_project already applies all date filters internally,
+                // so None means "filtered out or not a known marker".
+                if let Some(project) = detect_project(entry.path(), filename, &cfg.filters) {
+                    if let Some(ref lang) = cfg.language_filter {
+                        if project.language != lang.to_lowercase() {
+                            continue;
                         }
-                        if seen_paths.insert(project.path.clone())
-                            && tx.send(Some(project)).is_err()
-                        {
-                            return;
-                        }
+                    }
+                    if seen_paths.insert(project.path.clone())
+                        && tx.send(Some(project)).is_err()
+                    {
+                        return;
                     }
                 }
 
                 if cfg.bare_mode {
-                    if let Some(project) = detect_bare_project(entry.path(), filename) {
-                        if passes_date_filters(&project, &cfg.filters) {
-                            bare_candidates.push(project);
-                        }
+                    if let Some(project) =
+                        detect_bare_project(entry.path(), filename, &cfg.filters)
+                    {
+                        bare_candidates.push(project);
                     }
                 }
             } else if cfg.bare_mode
@@ -68,20 +65,10 @@ pub fn spawn_discovery(cfg: DiscoveryConfig, tx: mpsc::Sender<Option<Project>>) 
                 if let Some(project_path) = entry.path().parent() {
                     let project_path_str = project_path.to_string_lossy().to_string();
                     if !seen_paths.contains(&project_path_str) {
-                        let project = Project {
-                            name: project_path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("unknown")
-                                .to_string(),
-                            path: project_path_str,
-                            language: "unknown".to_string(),
-                            creation_date: get_folder_creation_date(project_path),
-                            last_commit_date: get_last_commit_date(project_path),
-                            initial_commit_date: get_initial_commit_date(project_path),
-                            last_commit_message: get_last_commit_message(project_path),
-                        };
-                        if passes_date_filters(&project, &cfg.filters) {
+                        // build_project_filtered applies filters with early-exit.
+                        if let Some(project) =
+                            build_project_filtered(project_path, "unknown", &cfg.filters)
+                        {
                             bare_candidates.push(project);
                         }
                     }

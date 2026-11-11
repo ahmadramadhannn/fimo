@@ -1,7 +1,6 @@
 use anyhow::Result;
 use std::time::SystemTime;
 
-use crate::project::Project;
 use crate::utils::parse_date;
 
 /// Parsed date-range filters derived from CLI arguments.
@@ -53,33 +52,3 @@ pub fn parse_opt_date(opt: Option<&String>) -> Result<Option<SystemTime>> {
     }
 }
 
-/// Returns `true` when a project's dates all satisfy every active filter bound.
-pub fn passes_date_filters(project: &Project, f: &DateFilters) -> bool {
-    if f.created_since.is_some_and(|s| project.creation_date < s) {
-        return false;
-    }
-    if f.created_until.is_some_and(|u| project.creation_date > u) {
-        return false;
-    }
-    if f.last_commit_since
-        .is_some_and(|s| project.last_commit_date.map_or(true, |d| d < s))
-    {
-        return false;
-    }
-    if f.last_commit_until
-        .is_some_and(|u| project.last_commit_date.map_or(true, |d| d > u))
-    {
-        return false;
-    }
-    if f.initial_commit_since
-        .is_some_and(|s| project.initial_commit_date.map_or(true, |d| d < s))
-    {
-        return false;
-    }
-    if f.initial_commit_until
-        .is_some_and(|u| project.initial_commit_date.map_or(true, |d| d > u))
-    {
-        return false;
-    }
-    true
-}
