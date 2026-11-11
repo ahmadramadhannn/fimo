@@ -344,36 +344,43 @@ pub fn ui(f: &mut Frame, app: &mut App) {
                 }
                 DisplayEntry::Project { project: p, is_grouped, .. } => {
                     let indent = if *is_grouped { "    " } else { "" };
-                    let created_str = format!("created {}", format_time_ago(p.creation_date));
+                    let dim  = Style::default().fg(Color::DarkGray);
+                    let cyan = Style::default().fg(Color::Cyan);
+                    let gray = Style::default().fg(Color::Gray);
 
-                    let last_commit_str = if let Some(commit_date) = p.last_commit_date {
-                        let date_str = format_date(commit_date);
-                        if p.last_commit_message.is_empty() {
-                            format!("commit {}", date_str)
-                        } else {
-                            format!("commit {}  {}", date_str, p.last_commit_message)
-                        }
-                    } else {
-                        "no commits".to_string()
+                    // Column 1 — folder creation date
+                    let created_value = format_time_ago(p.creation_date);
+
+                    // Column 2 — last commit
+                    let (commit_date_str, commit_msg) = match p.last_commit_date {
+                        Some(d) => (format_date(d), p.last_commit_message.as_str()),
+                        None    => (String::new(), ""),
                     };
 
-                    let content = Line::from(vec![
+                    let mut spans = vec![
                         Span::raw(indent),
                         Span::styled(format!(" {} ", p.language_icon()), Style::default()),
                         Span::styled(
                             format!("{:<25}", p.name),
                             Style::default().add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(
-                            format!("  {:<12}", created_str),
-                            Style::default().fg(Color::Cyan),
-                        ),
-                        Span::styled(
-                            format!("  {}", last_commit_str),
-                            Style::default().fg(Color::DarkGray),
-                        ),
-                    ]);
-                    ListItem::new(content)
+                        // created label + value
+                        Span::styled("  📁 ", dim),
+                        Span::styled(format!("{:<10}", created_value), cyan),
+                    ];
+
+                    // commit label + value
+                    if p.last_commit_date.is_some() {
+                        spans.push(Span::styled("  🔧 ", dim));
+                        spans.push(Span::styled(commit_date_str, gray));
+                        if !commit_msg.is_empty() {
+                            spans.push(Span::styled(format!("  {}", commit_msg), dim));
+                        }
+                    } else {
+                        spans.push(Span::styled("  no commits", dim));
+                    }
+
+                    ListItem::new(Line::from(spans))
                 }
             })
             .collect();
